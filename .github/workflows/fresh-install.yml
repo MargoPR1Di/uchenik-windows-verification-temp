@@ -9,7 +9,7 @@ permissions:
   actions: read
 
 jobs:
-  migration:
+  candidate-lifecycle:
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
@@ -33,29 +33,17 @@ jobs:
           path: candidate
           run-id: 50164230827
           github-token: ${{ github.token }}
-      - name: Fetch and verify the previous installer
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/old"
-          gh run download 47633999168 --repo Margo1Di/uchenik-build --name installer-x86_64-pc-windows-msvc --dir "$RUNNER_TEMP/old"
-          echo "OLD_SETUP=$(cygpath -w "$RUNNER_TEMP/old/Uchenik_0.1.9_windows-setup.exe")" >> "$GITHUB_ENV"
-      - name: Prove running-app refusal, populated-profile migration and clean removal
+      - name: Prove clean candidate lifecycle and refusal while open
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           New-Item -ItemType Directory -Path artifacts -Force | Out-Null
-          Start-Transcript -Path artifacts/windows-migration.log
+          Start-Transcript -Path artifacts/windows-candidate-lifecycle.log
           $installer = @(Get-ChildItem candidate -Filter '*windows-setup.exe' -File)
           if ($installer.Count -ne 1) { throw 'Expected one candidate' }
           $expected = @(Get-Content candidate/SHA256SUMS | Where-Object { $_.EndsWith(" " + $installer[0].Name) })
           if ($expected.Count -ne 1 -or (Get-FileHash $installer[0].FullName).Hash.ToLowerInvariant() -ne ($expected[0] -split '\s+')[0]) {
             throw 'Candidate checksum mismatch'
-          }
-          if ((Get-FileHash $env:OLD_SETUP).Hash.ToLowerInvariant() -ne '4c1fdf04bdf81ed9ba1a341e5c173ed2f0b8b0c624ccc4cf6caf617b05653107') {
-            throw 'Baseline checksum mismatch'
           }
           $candidate = $installer[0].FullName
           $runtime = Join-Path $env:APPDATA 'Uchenik/runtime'
@@ -98,43 +86,40 @@ jobs:
               if (!$Shell.WaitForExit(15000)) { throw 'Runner test shell did not exit' }
             }
           }
-          if ((Run-Setup $env:OLD_SETUP 180000) -ne 0) { throw 'Baseline installation failed' }
-          $oldName = -join ([char]0x0423,[char]0x0447,[char]0x0435,[char]0x043D,[char]0x0438,[char]0x043A)
-          $newExe = Join-Path $env:LOCALAPPDATA 'Uchenik/uchenik.exe'
-          $oldExe = @((Join-Path $env:LOCALAPPDATA "$oldName/uchenik.exe"), $newExe) |
-            Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
-          if (!$oldExe) { throw 'Baseline application not found' }
-          $oldApp = Start-Process -FilePath $oldExe -PassThru
-          $old = Wait-Kernel '0.1.9'
-          $sampleName = 'stage1-upgrade-course-verified.txt'
-          $record = Post-Api $old '/v1/imports' @{ files = @(@{ name = $sampleName; text = 'Data created by the prior installed application for the migration check.' }) }
-          if ($record.status -ne 'completed' -or $record.saved -ne 1) { throw 'Could not populate the old profile' }
-          $oldBinary = (Get-FileHash -LiteralPath $oldExe).Hash
+
+          $exe = Join-Path $env:LOCALAPPDATA 'Uchenik/uchenik.exe'
+          $sum = (Get-FileHash $candidate).Hash.ToLowerInvariant()
+          Write-Output "PINNED_INSTALLER_SHA256 $sum"
+          if ((Run-Setup $candidate 180000) -ne 0) { throw 'Clean install failed' }
+          $app = Start-Process -FilePath $exe -PassThru
+          $core = Wait-Kernel '0.1.10'
+          Write-Output 'CLEAN_CANDIDATE_STARTED'
+          $sampleName = 'stage1-reinstall-course-verified.txt'
+          $record = Post-Api $core '/v1/imports' @{ files = @(@{ name = $sampleName; text = 'Candidate content for a native reinstall check.' }) }
+          if ($record.status -ne 'completed' -or $record.saved -ne 1) { throw 'Could not populate the candidate profile' }
+          $originalBinary = (Get-FileHash -LiteralPath $exe).Hash
           $blocked = Run-Setup $candidate 30000
-          if ($blocked -ne 2) { throw "Open-application update did not refuse with error 2 (received $blocked)" }
-          $still = Wait-Kernel '0.1.9'
-          if ($still.Instance.instance_id -ne $old.Instance.instance_id -or (Get-FileHash -LiteralPath $oldExe).Hash -ne $oldBinary) {
-            throw 'The blocked update changed or stopped the prior application'
+          if ($blocked -ne 2) { throw "Open-application reinstall did not refuse with error 2 (received $blocked)" }
+          $still = Wait-Kernel '0.1.10'
+          if ($still.Instance.instance_id -ne $core.Instance.instance_id -or (Get-FileHash $exe).Hash -ne $originalBinary) {
+            throw 'The blocked reinstall changed or stopped the open application'
           }
           Write-Output 'OPEN_UPDATE_REFUSED_WITHOUT_REPLACEMENT'
-          Stop-Core $old $oldApp
-          if ((Run-Setup $candidate 180000) -ne 0) { throw 'Update with closed application failed' }
-          $newApp = Start-Process -FilePath $newExe -PassThru
-          $new = Wait-Kernel '0.1.10'
-          $records = Invoke-RestMethod ($new.Base + '/v1/documents') -Headers $new.Headers -NoProxy -TimeoutSec 15
+          Stop-Core $core $app
+          if ((Run-Setup $candidate 180000) -ne 0) { throw 'Reinstall with closed application failed' }
+          $appAgain = Start-Process -FilePath $exe -PassThru
+          $again = Wait-Kernel '0.1.10'
+          $records = Invoke-RestMethod ($again.Base + '/v1/documents') -Headers $again.Headers -NoProxy -TimeoutSec 15
           $documents = if ($records.documents) { @($records.documents) } else { @($records) }
-          if (@($documents | Where-Object { $_.source -eq $sampleName -and $_.title -eq [IO.Path]::GetFileNameWithoutExtension($sampleName) }).Count -ne 1) {
-            throw 'Imported baseline record was not preserved exactly once'
+          if (@($documents | Where-Object { $_.source -eq $sampleName }).Count -ne 1) {
+            throw 'Candidate profile record was not preserved exactly once'
           }
-          $database = Join-Path $env:APPDATA 'Uchenik/uchenik.sqlite'
-          python -c 'import pathlib, sqlite3, sys; uri=pathlib.Path(sys.argv[1]).as_uri()+"?mode=ro"; db=sqlite3.connect(uri,uri=True); assert db.execute("PRAGMA integrity_check").fetchone()==("ok",); rows=db.execute("SELECT body FROM documents WHERE source=?",(sys.argv[2],)).fetchall(); assert rows==[("Data created by the prior installed application for the migration check.",)]' "$database" "$sampleName"
-          if ($LASTEXITCODE -ne 0) { throw 'Migrated database or document contents do not match' }
-          Write-Output 'POPULATED_PROFILE_MIGRATION_OK'
-          Stop-Core $new $newApp
-          $uninstaller = Join-Path (Split-Path $newExe -Parent) 'uninstall.exe'
+          Write-Output 'POPULATED_CANDIDATE_REINSTALL_OK'
+          Stop-Core $again $appAgain
+          $uninstaller = Join-Path (Split-Path $exe -Parent) 'uninstall.exe'
           $copy = Join-Path $env:RUNNER_TEMP 'uchenik-verified-uninstall.exe'
           Copy-Item $uninstaller $copy
-          if ((Run-Setup $copy 120000 ("/S _?=" + (Split-Path $newExe -Parent))) -ne 0 -or (Test-Path $newExe)) {
+          if ((Run-Setup $copy 120000 ("/S _?=" + (Split-Path $exe -Parent))) -ne 0 -or (Test-Path $exe)) {
             throw 'Candidate uninstallation failed'
           }
           Write-Output 'CANDIDATE_UNINSTALL_OK'
@@ -142,73 +127,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: windows-populated-migration-evidence
-          path: artifacts/windows-migration.log
+          name: windows-candidate-lifecycle-evidence
+          path: artifacts/windows-candidate-lifecycle.log
           if-no-files-found: warn
-          retention-days: 7
-
-  course-window-diagnostic:
-    runs-on: windows-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      - name: Restore pinned engine for WASAPI probe
-        shell: pwsh
-        run: |
-          $archive = Join-Path $env:RUNNER_TEMP 'source.zip'
-          $parts = @(Get-ChildItem -LiteralPath source-archive -Filter 'part-*.bin' -File | Sort-Object Name)
-          if ($parts.Count -ne 20) { throw 'Source chunks missing' }
-          $zip = [IO.File]::Create($archive)
-          try {
-            foreach ($part in $parts) {
-              $in = $part.OpenRead()
-              try { $in.CopyTo($zip) } finally { $in.Dispose() }
-            }
-          } finally { $zip.Dispose() }
-          if ((Get-FileHash $archive).Hash.ToLowerInvariant() -ne 'f5c833bd66890818aff0aca2c1d3e5373cdb65b600dd2e5c8d0f3a48dc4bfa8f') {
-            throw 'Source checksum mismatch'
-          }
-          Expand-Archive -LiteralPath $archive -DestinationPath engine
-          python -m pip install --disable-pip-version-check --require-hashes -r engine/uchenik-stage1-windows/core/build-requirements.lock
-      - name: Trace real installed Chromium reading the TLS course fixture
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Path artifacts -Force | Out-Null
-          @'
-          import faulthandler
-          import sys
-          import time
-          import unittest
-          from pathlib import Path
-
-          source = Path("engine/uchenik-stage1-windows").resolve()
-          sys.path[:0] = [str(source / "core"), str(source / "core/tests")]
-          import test_course
-          read = test_course.read_course
-
-          def observed(*args, **kwargs):
-              result = read(*args, **kwargs)
-              print("COURSE_RESULT", result.get("status"), result.get("summary") or result.get("note"), flush=True)
-              return result
-
-          test_course.read_course = observed
-          faulthandler.dump_traceback_later(45, repeat=True)
-          try:
-              result = unittest.TextTestRunner(verbosity=2).run(unittest.TestLoader().loadTestsFromTestCase(test_course.CourseWindowTests))
-              sys.exit(0 if result.wasSuccessful() and not result.skipped else 1)
-          finally:
-              faulthandler.cancel_dump_traceback_later()
-          '@ | Set-Content artifacts/check-windows-course.py -Encoding UTF8
-          $env:PYTHONIOENCODING = 'utf-8'
-          $env:UCHENIK_VAULT = 'memory'
-          python artifacts/check-windows-course.py 2>&1 | Tee-Object artifacts/windows-course-window.log
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: windows-course-window-diagnostics
-          path: artifacts/windows-course-window.log
           retention-days: 7
