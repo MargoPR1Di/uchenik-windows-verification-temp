@@ -1,3 +1,3 @@
 # Temporary Windows verification
 
-This branch builds the archived source revision f36764bdb2f01040179f2136d8d19738421709e5. The workflow verifies its SHA-256 before extracting it. Build outputs are Actions artifacts.
+The workflow builds source revision c8fbd095039bc5e9e8ffbc6ed32173b2c440e388 from the included archive after verifying its SHA-256. Build outputs are Actions artifacts.

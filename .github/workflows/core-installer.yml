@@ -233,14 +233,14 @@ jobs:
               try { $inputStream.CopyTo($output) } finally { $inputStream.Dispose() }
             }
           } finally { $output.Dispose() }
-          if ((Get-FileHash -Algorithm SHA256 $zip).Hash.ToLowerInvariant() -ne '27675256028de5aecc362b397d249e5b1bfdf2976be12354ecec7f0699147d98') {
+          if ((Get-FileHash -Algorithm SHA256 $zip).Hash.ToLowerInvariant() -ne 'f5c833bd66890818aff0aca2c1d3e5373cdb65b600dd2e5c8d0f3a48dc4bfa8f') {
             throw 'Source archive checksum mismatch'
           }
           $folder = Join-Path $env:RUNNER_TEMP 'uchenik-source'
           Expand-Archive -LiteralPath $zip -DestinationPath $folder
           Get-ChildItem -Force -LiteralPath (Join-Path $folder 'uchenik-stage1-windows') |
             Copy-Item -Destination $env:GITHUB_WORKSPACE -Force -Recurse
-          "Source revision f36764bdb2f01040179f2136d8d19738421709e5"
+          "Source revision c8fbd095039bc5e9e8ffbc6ed32173b2c440e388"
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
