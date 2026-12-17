@@ -19,7 +19,7 @@ on:
       - main
       - "feat/**"
       - fix/connect-2
-      - ci/windows-stage1
+      - ci/windows-stage1-clean
 
 concurrency:
   group: uchenik-${{ github.workflow }}-${{ github.ref }}
@@ -34,7 +34,7 @@ env:
 
 jobs:
   connect-clients:
-    if: ${{ !(inputs.windows_verification || github.ref == 'refs/heads/ci/windows-stage1') }}
+    if: ${{ !(inputs.windows_verification || github.ref == 'refs/heads/ci/windows-stage1-clean') }}
     name: connect-${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
@@ -68,7 +68,7 @@ jobs:
           UCHENIK_SKIP_LIVE_BROWSER: "1"
 
   test-ubuntu:
-    if: ${{ !(inputs.windows_verification || github.ref == 'refs/heads/ci/windows-stage1') && github.repository == 'Margo1Di/uchenik-build' }}
+    if: ${{ !(inputs.windows_verification || github.ref == 'refs/heads/ci/windows-stage1-clean') && github.repository == 'Margo1Di/uchenik-build' }}
     name: test-ubuntu
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -208,12 +208,12 @@ jobs:
           WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
 
   package:
-    if: (inputs.windows_verification || github.ref == 'refs/heads/ci/windows-stage1') || github.event_name == 'workflow_dispatch' || (github.repository == 'Margo1Di/uchenik-build' && github.ref == 'refs/heads/main')
+    if: (inputs.windows_verification || github.ref == 'refs/heads/ci/windows-stage1-clean') || github.event_name == 'workflow_dispatch' || (github.repository == 'Margo1Di/uchenik-build' && github.ref == 'refs/heads/main')
     name: package-${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON((inputs.windows_verification || github.ref == 'refs/heads/ci/windows-stage1')
+        include: ${{ fromJSON((inputs.windows_verification || github.ref == 'refs/heads/ci/windows-stage1-clean')
           && '[{"os":"windows-latest","target":"x86_64-pc-windows-msvc","bundles":"nsis","installer":"Uchenik_VERSION_windows-setup.exe"}]'
           || '[{"os":"windows-latest","target":"x86_64-pc-windows-msvc","bundles":"nsis","installer":"Uchenik_VERSION_windows-setup.exe"},{"os":"macos-15","target":"aarch64-apple-darwin","bundles":"dmg,app","installer":"Uchenik_VERSION_mac-apple-silicon.dmg"},{"os":"macos-15-intel","target":"x86_64-apple-darwin","bundles":"dmg,app","installer":"Uchenik_VERSION_mac-intel.dmg"}]') }}
     runs-on: ${{ matrix.os }}
@@ -243,6 +243,7 @@ jobs:
           $probes = @{
             'check-live-webinar.py' = '0d829ab4a7ce9bbfa2fc8048b67b0918c15fd8e685a74ec22bad78ccf7483055'
             'check-mcp-bridge.py' = 'ae70235ff6f3cc0cb2ec903fa905414d6e363db942340638000d4bd351ad0773'
+            'capture-window.ps1' = '06dbc4df064f82e010ccf60ebec299ad4aac6aeffb7e18c964a08eeffacd82ee'
           }
           foreach ($name in $probes.Keys) {
             $from = Join-Path 'probe-overrides' $name
@@ -251,7 +252,7 @@ jobs:
             }
             Copy-Item -LiteralPath $from -Destination (Join-Path 'probes' $name) -Force
           }
-          "Source revision 2590a92c71e312c86d910fb956719679bf8f84a6 (prior verified archive plus two checksummed probe updates)"
+          "Source revision a21a9bcfe55638852ca3f8b82f0889b2713bfeeb (prior verified archive plus checksummed probe updates)"
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -261,6 +262,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
+          cache-on-failure: true
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
@@ -269,7 +271,7 @@ jobs:
           path: ~/.npm
           key: npm-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
       - name: Prepare Windows browser and speech fixture
-        if: (inputs.windows_verification || github.ref == 'refs/heads/ci/windows-stage1')
+        if: (inputs.windows_verification || github.ref == 'refs/heads/ci/windows-stage1-clean')
         shell: pwsh
         run: |
           $chrome = @("$env:ProgramFiles\Google\Chrome\Application", "${env:ProgramFiles(x86)}\Google\Chrome\Application") |
@@ -514,8 +516,15 @@ jobs:
         run: |
           set -euo pipefail
           PYTHONPATH=core python3 probes/sign-checksums.py dist-release
+      - name: Store Windows engineering candidate before installation checks
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-engineering-candidate
+          path: dist-release/*
+          retention-days: 2
+          if-no-files-found: error
       - name: Check clean Windows installation
-        if: (inputs.windows_verification || github.ref == 'refs/heads/ci/windows-stage1')
+        if: (inputs.windows_verification || github.ref == 'refs/heads/ci/windows-stage1-clean')
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Path artifacts -Force | Out-Null
@@ -527,7 +536,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          USE_PINNED_BASELINE: ${{ (inputs.windows_verification || github.ref == 'refs/heads/ci/windows-stage1') }}
+          USE_PINNED_BASELINE: ${{ (inputs.windows_verification || github.ref == 'refs/heads/ci/windows-stage1-clean') }}
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/old"
