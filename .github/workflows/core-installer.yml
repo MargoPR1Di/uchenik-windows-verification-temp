@@ -240,7 +240,18 @@ jobs:
           Expand-Archive -LiteralPath $zip -DestinationPath $folder
           Get-ChildItem -Force -LiteralPath (Join-Path $folder 'uchenik-stage1-windows') |
             Copy-Item -Destination $env:GITHUB_WORKSPACE -Force -Recurse
-          "Source revision c8fbd095039bc5e9e8ffbc6ed32173b2c440e388"
+          $probes = @{
+            'check-live-webinar.py' = '0d829ab4a7ce9bbfa2fc8048b67b0918c15fd8e685a74ec22bad78ccf7483055'
+            'check-mcp-bridge.py' = 'ae70235ff6f3cc0cb2ec903fa905414d6e363db942340638000d4bd351ad0773'
+          }
+          foreach ($name in $probes.Keys) {
+            $from = Join-Path 'probe-overrides' $name
+            if ((Get-FileHash -Algorithm SHA256 $from).Hash.ToLowerInvariant() -ne $probes[$name]) {
+              throw "Verification probe checksum mismatch: $name"
+            }
+            Copy-Item -LiteralPath $from -Destination (Join-Path 'probes' $name) -Force
+          }
+          "Source revision 2590a92c71e312c86d910fb956719679bf8f84a6 (prior verified archive plus two checksummed probe updates)"
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -408,7 +419,7 @@ jobs:
           wav="${GITHUB_WORKSPACE}/core/tests/fixtures/ru-short.wav"
           if command -v cygpath >/dev/null; then profile="$(cygpath -w "$profile")"; wav="$(cygpath -w "$wav")"; fi
           python3 probes/check-frozen.py "$frozen_bin" "$profile" "$wav"
-          python3 probes/check-mcp-bridge.py "$frozen_bin"
+
           mkdir -p src-tauri/binaries
           if [ "${{ matrix.os }}" = "windows-latest" ]; then
             cp dist/uchenik-core.exe "src-tauri/binaries/uchenik-core-${{ matrix.target }}.exe"
@@ -440,6 +451,13 @@ jobs:
             export UCHENIK_HOME="${RUNNER_TEMP}/uchenik-voice"
             ./dist/uchenik-core voice-fetch
           fi
+      - name: Check MCP bridge on the frozen Windows core
+        id: frozen-bridge
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          python probes/check-mcp-bridge.py ./dist/uchenik-core.exe 2>&1 | tee artifacts/windows-frozen-bridge.log
       - name: Make icons
         shell: bash
         run: npm run tauri -- icon src-tauri/icons/icon.png -o src-tauri/icons
@@ -513,11 +531,8 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/old"
-          if [ "$USE_PINNED_BASELINE" = "true" ] || ! gh release download uchenik-0.1.9-2 --repo Margo1Di/uchenik-build --pattern '*windows-setup.exe' --dir "$RUNNER_TEMP/old" --clobber; then
-            echo "Проверка обновления с закреплённого установщика 0.1.9"
-            gh release download uchenik-v0.1.9-47633999168 --repo Margo1Di/uchenik-build --pattern 'Uchenik_0.1.9_windows-setup.exe' --dir "$RUNNER_TEMP/old" --clobber
-            python3 -c 'import hashlib,pathlib,sys; p=pathlib.Path(sys.argv[1]); d=hashlib.sha256(p.read_bytes()).hexdigest(); assert d=="4c1fdf04bdf81ed9ba1a341e5c173ed2f0b8b0c624ccc4cf6caf617b05653107", d' "$RUNNER_TEMP/old/Uchenik_0.1.9_windows-setup.exe"
-          fi
+          gh run download 47633999168 --repo Margo1Di/uchenik-build --name installer-x86_64-pc-windows-msvc --dir "$RUNNER_TEMP/old"
+          python3 -c 'import hashlib,pathlib,sys; p=pathlib.Path(sys.argv[1]); d=hashlib.sha256(p.read_bytes()).hexdigest(); assert d=="4c1fdf04bdf81ed9ba1a341e5c173ed2f0b8b0c624ccc4cf6caf617b05653107", d' "$RUNNER_TEMP/old/Uchenik_0.1.9_windows-setup.exe"
           old=$(find "$RUNNER_TEMP/old" -name '*.exe' | head -1)
           test -n "$old"
           test -s "$old"
@@ -597,16 +612,16 @@ jobs:
       - name: Upload installer
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ steps.windows-webinar.outcome == 'success' && 'installer' || 'engineering-installer' }}-${{ matrix.target }}
+          name: ${{ (steps.windows-webinar.outcome == 'success' && steps.frozen-bridge.outcome == 'success') && 'installer' || 'engineering-installer' }}-${{ matrix.target }}
           path: dist-release/*
           retention-days: 3
           if-no-files-found: error
 
-      - name: Enforce webinar verification gate
-        if: steps.windows-webinar.outcome != 'success'
+      - name: Enforce Windows verification gates
+        if: steps.windows-webinar.outcome != 'success' || steps.frozen-bridge.outcome != 'success'
         shell: bash
         run: |
-          echo "The Windows webinar probe did not pass. An engineering artifact is not a verified installer."
+          echo "At least one native runtime verification did not pass. An engineering artifact is not a verified installer."
           exit 1
 
   release:
