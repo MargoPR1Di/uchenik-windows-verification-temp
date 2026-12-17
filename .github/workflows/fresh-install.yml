@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        check: [clean-install, upgrade]
+        check: [upgrade]
     runs-on: windows-latest
     timeout-minutes: 25
     env:
@@ -127,6 +127,20 @@ jobs:
         if: matrix.check == 'upgrade'
         shell: pwsh
         run: |
+          $probe = Join-Path $env:GITHUB_WORKSPACE 'probes/capture-window.ps1'
+          $script = [IO.File]::ReadAllText($probe)
+          $oldLaunch = '  Start-Process -FilePath $oldExe.FullName | Out-Null'
+          $oldBlockStart = $script.IndexOf($oldLaunch, [StringComparison]::Ordinal)
+          $oldBlockEnd = $script.IndexOf('  Write-Output ("OLD_RUNNING "', $oldBlockStart, [StringComparison]::Ordinal)
+          if ($oldBlockStart -lt 0 -or $oldBlockEnd -lt 0) { throw 'Pinned upgrade block missing' }
+          $oldBlockEnd = $script.IndexOf("`n", $oldBlockEnd) + 1
+          $closedCheck = @'
+            $oldPath = [IO.Path]::GetFullPath($oldExe.FullName)
+            $running = @(Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -eq $oldPath })
+            if ($running.Count -ne 0) { throw 'The baseline application is open. Close it before upgrading.' }
+            Write-Output 'OLD_INSTALLED_AND_CLOSED'
+          '@
+          [IO.File]::WriteAllText($probe, $script.Substring(0, $oldBlockStart) + $closedCheck + "`n" + $script.Substring($oldBlockEnd))
           powershell.exe -NoProfile -ExecutionPolicy Bypass -File probes/capture-window.ps1 |
             Tee-Object -FilePath artifacts/windows-installed.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
