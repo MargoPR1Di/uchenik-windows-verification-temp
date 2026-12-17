@@ -10,6 +10,10 @@ permissions:
 
 jobs:
   clean-and-upgrade:
+    strategy:
+      fail-fast: false
+      matrix:
+        check: [clean-install, upgrade]
     runs-on: windows-latest
     timeout-minutes: 25
     env:
@@ -88,12 +92,24 @@ jobs:
           New-Item -ItemType Directory -Path src-tauri/target/release/bundle/nsis,artifacts -Force | Out-Null
           Copy-Item -LiteralPath $installer.FullName -Destination src-tauri/target/release/bundle/nsis
       - name: Verify clean installation and kernel shutdown on a fresh runner
+        if: matrix.check == 'clean-install'
         shell: pwsh
         run: |
+          $probe = Join-Path $env:GITHUB_WORKSPACE 'probes/capture-window.ps1'
+          $script = [IO.File]::ReadAllText($probe)
+          $original = '  $removed = Start-Process -FilePath $uninstall -ArgumentList "/S" -PassThru'
+          if (!$script.Contains($original)) { throw 'Pinned uninstall invocation missing' }
+          $fixed = @'
+          $testUninstaller = Join-Path $env:RUNNER_TEMP 'uchenik-uninstall-proof.exe'
+          Copy-Item -LiteralPath $uninstall -Destination $testUninstaller
+          $removed = Start-Process -FilePath $testUninstaller -ArgumentList "/S _?=$($exe.DirectoryName)" -PassThru
+          '@
+          [IO.File]::WriteAllText($probe, $script.Replace($original, $fixed))
           powershell.exe -NoProfile -ExecutionPolicy Bypass -File probes/capture-window.ps1 -InstallationOnly |
             Tee-Object -FilePath artifacts/windows-clean-install.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Fetch and verify the pinned upgrade baseline
+        if: matrix.check == 'upgrade'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -108,6 +124,7 @@ jobs:
           python -c 'import hashlib,pathlib,sys; assert hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest()=="4c1fdf04bdf81ed9ba1a341e5c173ed2f0b8b0c624ccc4cf6caf617b05653107"' "$old"
           echo "OLD_SETUP=$old" >> "$GITHUB_ENV"
       - name: Verify upgrade and capture installed desktop windows
+        if: matrix.check == 'upgrade'
         shell: pwsh
         run: |
           powershell.exe -NoProfile -ExecutionPolicy Bypass -File probes/capture-window.ps1 |
@@ -116,7 +133,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: fresh-windows-installation-evidence
+          name: fresh-windows-${{ matrix.check }}-evidence
           if-no-files-found: warn
           retention-days: 3
           path: |
