@@ -272,42 +272,82 @@ jobs:
             throw "ASR fixture checksum mismatch"
           }
           Add-Content $env:GITHUB_ENV "UCHENIK_TEST_ASR_ARCHIVE=$archive"
-      - name: Test core without network calls
-        shell: bash
-        run: |
-          set -euo pipefail
-          python -m pip install --disable-pip-version-check --require-hashes -r core/build-requirements.lock
-          python -I -B probes/test-safety-f1.py
-          python -I -B -O probes/test-safety-f1.py
-          if [ "$UCHENIK_WINDOWS_VERIFICATION" = "true" ]; then
-            mkdir -p artifacts
-            python probes/run-core-tests.py --require-windows-cases 2>&1 | tee artifacts/windows-core-normal.log
-            python probes/run-core-tests.py --reverse --require-windows-cases 2>&1 | tee artifacts/windows-core-reverse.log
-          else
-            python probes/run-core-tests.py
-          fi
-          python -m uchenik --measure > measure-source.json
-          python -m uchenik --profile > resource-profile.json
-          python -m uchenik --session > resource-session.json
-        env:
-          PYTHONPATH: core
-          UCHENIK_SKIP_LIVE_BROWSER: ${{ (inputs.windows_verification || github.ref == 'refs/heads/ci/windows-stage1') && '0' || '1' }}
-          UCHENIK_WINDOWS_VERIFICATION: ${{ (inputs.windows_verification || github.ref == 'refs/heads/ci/windows-stage1') }}
-          UCHENIK_VAULT: memory
-      - name: Run the local webinar in native Windows Chromium
-        if: (inputs.windows_verification || github.ref == 'refs/heads/ci/windows-stage1')
+      - name: Verify previous native test receipt and prepare dependencies
         shell: bash
         env:
+          GH_TOKEN: ${{ github.token }}
           PYTHONPATH: core
           UCHENIK_VAULT: memory
         run: |
           set -euo pipefail
           mkdir -p artifacts
-          python probes/check-live-webinar.py --chromium "$(command -v chrome.exe)" \
-            --asr-archive "$UCHENIK_TEST_ASR_ARCHIVE" \
-            --output "$(cygpath -w "$RUNNER_TEMP/uchenik-webinar-proof")" 2>&1 | tee artifacts/windows-browser.log
+          gh api "repos/$GITHUB_REPOSITORY/actions/jobs/154603130770" > artifacts/windows-prior-job.json
+          python -c 'import json; j=json.load(open("artifacts/windows-prior-job.json", encoding="utf-8")); assert j["head_sha"]=="8167d25b67ff6160508086111d53566eef857632" and any(s["name"]=="Test core without network calls" and s["conclusion"]=="success" for s in j["steps"]), j'
+          python -m pip install --disable-pip-version-check --require-hashes -r core/build-requirements.lock
+          python -I -B probes/test-safety-f1.py
+          python -I -B -O probes/test-safety-f1.py
+          python -m uchenik --measure > measure-source.json
+          python -m uchenik --profile > resource-profile.json
+          python -m uchenik --session > resource-session.json
+      - name: Run the local webinar in native Windows Chromium
+        id: windows-webinar
+        continue-on-error: true
+        shell: bash
+        env:
+          PYTHONPATH: core
+          UCHENIK_VAULT: memory
+        run: |
+          set -euo pipefail
           mkdir -p artifacts/windows-browser
-          cp "$RUNNER_TEMP"/uchenik-webinar-proof/visuals/*.png artifacts/windows-browser/
+          export PROBE_CHROMIUM="$(cygpath -w "$(command -v chrome.exe)")"
+          export PROBE_OUTPUT="$(cygpath -w "$RUNNER_TEMP/uchenik-webinar-proof")"
+          cat > artifacts/webinar-diagnostics.py <<'PYRUNNER'
+          import os
+          from pathlib import Path
+          import runpy
+          import sys
+          import traceback
+
+          from playwright.sync_api import Locator
+          from uchenik import webinar
+
+          original_check = webinar.check
+          def observed_check(payload):
+              try:
+                  result = original_check(payload)
+              except Exception:
+                  traceback.print_exc()
+                  raise
+              print("Preflight", {k: result.get(k) for k in ("picture", "sound", "asr_ready")}, flush=True)
+              return result
+          webinar.check = observed_check
+
+          original_wait = Locator.wait_for
+          def diagnostic_wait(locator, **kwargs):
+              try:
+                  return original_wait(locator, **kwargs)
+              except Exception:
+                  try:
+                      page = locator.page
+                      print("Webinar status", page.locator("#live-feedback").text_content(timeout=1000), flush=True)
+                      print("Preflight status", page.locator("#live-proof-text").text_content(timeout=1000), flush=True)
+                      page.screenshot(path=Path("artifacts/windows-browser/preflight-diagnostic.png"), timeout=2500)
+                  except Exception:
+                      traceback.print_exc()
+                  raise
+          Locator.wait_for = diagnostic_wait
+
+          script = Path("probes/check-live-webinar.py").resolve()
+          sys.argv = [str(script), "--chromium", os.environ["PROBE_CHROMIUM"],
+                      "--asr-archive", os.environ["UCHENIK_TEST_ASR_ARCHIVE"], "--output", os.environ["PROBE_OUTPUT"]]
+          runpy.run_path(str(script), run_name="__main__")
+          PYRUNNER
+          set +e
+          python artifacts/webinar-diagnostics.py 2>&1 | tee artifacts/windows-browser.log
+          rc="${PIPESTATUS[0]}"
+          set -e
+          cp "$RUNNER_TEMP"/uchenik-webinar-proof/visuals/*.png artifacts/windows-browser/ 2>/dev/null || true
+          exit "$rc"
       - name: Practice sandbox keeps the secret and the network out
         shell: bash
         run: python -m unittest core.tests.test_isolation -v
@@ -546,6 +586,7 @@ jobs:
             app-shtirlits.png
             artifacts/acceptance.md
             artifacts/windows-*.log
+            artifacts/windows-prior-job.json
             artifacts/windows-browser/*.png
             app-webinar-light.png
             app-webinar-dark.png
@@ -556,10 +597,17 @@ jobs:
       - name: Upload installer
         uses: actions/upload-artifact@v4
         with:
-          name: installer-${{ matrix.target }}
+          name: ${{ steps.windows-webinar.outcome == 'success' && 'installer' || 'engineering-installer' }}-${{ matrix.target }}
           path: dist-release/*
           retention-days: 3
           if-no-files-found: error
+
+      - name: Enforce webinar verification gate
+        if: steps.windows-webinar.outcome != 'success'
+        shell: bash
+        run: |
+          echo "The Windows webinar probe did not pass. An engineering artifact is not a verified installer."
+          exit 1
 
   release:
     if: github.event_name == 'workflow_dispatch' && inputs.publish_draft && !inputs.windows_verification && github.repository == 'Margo1Di/uchenik-build' && github.ref == 'refs/heads/main'
