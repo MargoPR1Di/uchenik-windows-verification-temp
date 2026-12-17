@@ -116,11 +116,23 @@ jobs:
           }
           Write-Output 'POPULATED_CANDIDATE_REINSTALL_OK'
           Stop-Core $again $appAgain
-          $uninstaller = Join-Path (Split-Path $exe -Parent) 'uninstall.exe'
+          $installDirectory = Split-Path $exe -Parent
+          $limit = (Get-Date).AddSeconds(20)
+          do {
+            $left = @(Get-CimInstance Win32_Process | Where-Object {
+              $_.Name -match '^uchenik(?:-core)?\.exe$' -and $_.ExecutablePath -and
+                $_.ExecutablePath.StartsWith($installDirectory + '\',[System.StringComparison]::OrdinalIgnoreCase)
+            })
+            if ($left.Count -eq 0) { break }
+            Start-Sleep -Milliseconds 250
+          } while ((Get-Date) -lt $limit)
+          if ($left.Count -ne 0) { throw 'Installed launcher or core did not exit within its shutdown deadline' }
+          $uninstaller = Join-Path $installDirectory 'uninstall.exe'
           $copy = Join-Path $env:RUNNER_TEMP 'uchenik-verified-uninstall.exe'
           Copy-Item $uninstaller $copy
-          if ((Run-Setup $copy 120000 ("/S _?=" + (Split-Path $exe -Parent))) -ne 0 -or (Test-Path $exe)) {
-            throw 'Candidate uninstallation failed'
+          $uninstallCode = Run-Setup $copy 120000 ("/S _?=" + $installDirectory)
+          if ($uninstallCode -ne 0 -or (Test-Path $exe)) {
+            throw "Candidate uninstallation failed with exit code $uninstallCode and executable present: $(Test-Path $exe)"
           }
           Write-Output 'CANDIDATE_UNINSTALL_OK'
           Stop-Transcript
