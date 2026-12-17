@@ -123,7 +123,12 @@ jobs:
           $new = Wait-Kernel '0.1.10'
           $records = Invoke-RestMethod ($new.Base + '/v1/documents') -Headers $new.Headers -NoProxy -TimeoutSec 15
           $documents = if ($records.documents) { @($records.documents) } else { @($records) }
-          if (@($documents | Where-Object { $_.title -eq $sampleName }).Count -ne 1) { throw 'Imported baseline record was not preserved exactly once' }
+          if (@($documents | Where-Object { $_.source -eq $sampleName -and $_.title -eq [IO.Path]::GetFileNameWithoutExtension($sampleName) }).Count -ne 1) {
+            throw 'Imported baseline record was not preserved exactly once'
+          }
+          $database = Join-Path $env:APPDATA 'Uchenik/uchenik.sqlite'
+          python -c 'import pathlib, sqlite3, sys; uri=pathlib.Path(sys.argv[1]).as_uri()+"?mode=ro"; db=sqlite3.connect(uri,uri=True); assert db.execute("PRAGMA integrity_check").fetchone()==("ok",); rows=db.execute("SELECT body FROM documents WHERE source=?",(sys.argv[2],)).fetchall(); assert rows==[("Data created by the prior installed application for the migration check.",)]' "$database" "$sampleName"
+          if ($LASTEXITCODE -ne 0) { throw 'Migrated database or document contents do not match' }
           Write-Output 'POPULATED_PROFILE_MIGRATION_OK'
           Stop-Core $new $newApp
           $uninstaller = Join-Path (Split-Path $newExe -Parent) 'uninstall.exe'
