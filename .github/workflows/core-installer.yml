@@ -154,6 +154,261 @@ jobs:
         run: |
           set -euo pipefail
           python probes/build-core.py
+          catalog_home="${RUNNER_TEMP}/uchenik-catalog-check"
+          mkdir -p "$catalog_home"
+          if command -v cygpath >/dev/null; then export UCHENIK_HOME="$(cygpath -w "$catalog_home")"; else export UCHENIK_HOME="$catalog_home"; fi
+          if [ -f dist/uchenik-core.exe ]; then ./dist/uchenik-core.exe >"$catalog_home/core.log" 2>&1 & else ./dist/uchenik-core >"$catalog_home/core.log" 2>&1 & fi
+          catalog_pid=$!
+          catalog_ok=0
+          for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+            if python3 probes/check-catalog.py; then catalog_ok=1; break; fi
+            sleep 1
+          done
+          if [ -f dist/uchenik-core.exe ]; then taskkill //F //T //PID "$catalog_pid" >/dev/null 2>&1 || true; else kill "$catalog_pid" >/dev/null 2>&1 || true; fi
+          if [ "$catalog_ok" != "1" ]; then echo "CATALOG_MISSING"; cat "$catalog_home/core.log" || true; exit 1; fi
+          mkdir -p src-tauri/binaries
+          cp dist/uchenik-core.exe src-tauri/binaries/uchenik-core-x86_64-pc-windows-msvc.exe
+          msys_home="${RUNNER_TEMP}/uchenik-voice"
+          mkdir -p "$msys_home"
+          if command -v cygpath >/dev/null; then
+            export UCHENIK_HOME="$(cygpath -w "$msys_home")"
+          else
+            export UCHENIK_HOME="$msys_home"
+          fi
+          set +e
+          ./dist/uchenik-core.exe voice-fetch
+          fetch_code=$?
+          set -e
+          echo "voice-fetch exit ${fetch_code}"
+          find "$msys_home" -maxdepth 3 -type f | head -40 || true
+          if [ "$fetch_code" -ne 0 ]; then
+            cat "$msys_home/models/download.json" || true
+            exit "$fetch_code"
+          fi
+          wav="${GITHUB_WORKSPACE}/core/tests/fixtures/ru-short.wav"
+          test -f "$wav"
+          if command -v cygpath >/dev/null; then
+            wav_arg="$(cygpath -w "$wav")"
+            heard_arg="$(cygpath -w "${RUNNER_TEMP}/heard.json")"
+          else
+            wav_arg="$wav"
+            heard_arg="${RUNNER_TEMP}/heard.json"
+          fi
+          ./dist/uchenik-core.exe voice-transcribe "$wav_arg" "$heard_arg"
+          python -c 'import json,sys; found=json.load(open(sys.argv[1],encoding="utf-8")); assert found.get("ok") and "люблю" in found.get("text",""), found' "$heard_arg"
+          npm ci --cache ~/.npm --no-audit --no-fund
+          npm run tauri -- icon src-tauri/icons/icon.png -o src-tauri/icons
+          # Секреты подписи на проверке ветки не обязательны: пустые переменные снимаются.
+          for name in WINDOWS_CERTIFICATE WINDOWS_CERTIFICATE_PASSWORD; do
+            if [ -z "${!name:-}" ]; then unset "$name" || true; fi
+          done
+          npm run tauri -- build --bundles nsis -- --locked
+        env:
+          WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+
+  package:
+    if: (inputs.windows_verification || github.ref == 'refs/heads/ci/windows-stage1-clean') || github.event_name == 'workflow_dispatch' || (github.repository == 'Margo1Di/uchenik-build' && github.ref == 'refs/heads/main')
+    name: package-${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON((inputs.windows_verification || github.ref == 'refs/heads/ci/windows-stage1-clean')
+          && '[{"os":"windows-latest","target":"x86_64-pc-windows-msvc","bundles":"nsis","installer":"Uchenik_VERSION_windows-setup.exe"}]'
+          || '[{"os":"windows-latest","target":"x86_64-pc-windows-msvc","bundles":"nsis","installer":"Uchenik_VERSION_windows-setup.exe"},{"os":"macos-15","target":"aarch64-apple-darwin","bundles":"dmg,app","installer":"Uchenik_VERSION_mac-apple-silicon.dmg"},{"os":"macos-15-intel","target":"x86_64-apple-darwin","bundles":"dmg,app","installer":"Uchenik_VERSION_mac-intel.dmg"}]') }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+      - name: Restore exact verification source
+        shell: pwsh
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP 'uchenik-source.zip'
+          $parts = @(Get-ChildItem -LiteralPath 'source-archive' -Filter 'part-*.bin' -File | Sort-Object Name)
+          if ($parts.Count -ne 20) { throw "Unexpected source archive part count: $($parts.Count)" }
+          $output = [IO.File]::Create($zip)
+          try {
+            foreach ($part in $parts) {
+              $inputStream = $part.OpenRead()
+              try { $inputStream.CopyTo($output) } finally { $inputStream.Dispose() }
+            }
+          } finally { $output.Dispose() }
+          if ((Get-FileHash -Algorithm SHA256 $zip).Hash.ToLowerInvariant() -ne 'f5c833bd66890818aff0aca2c1d3e5373cdb65b600dd2e5c8d0f3a48dc4bfa8f') {
+            throw 'Source archive checksum mismatch'
+          }
+          $folder = Join-Path $env:RUNNER_TEMP 'uchenik-source'
+          Expand-Archive -LiteralPath $zip -DestinationPath $folder
+          $compressed = [Convert]::FromBase64String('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')
+          $stream = [IO.MemoryStream]::new($compressed)
+          $gzip = [IO.Compression.GZipStream]::new($stream, [IO.Compression.CompressionMode]::Decompress)
+          $patch = Join-Path $env:RUNNER_TEMP 'uchenik-source.patch'
+          $patchFile = [IO.File]::Create($patch)
+          try { $gzip.CopyTo($patchFile) } finally { $patchFile.Dispose(); $gzip.Dispose(); $stream.Dispose() }
+          $source = Join-Path $folder 'uchenik-stage1-windows'
+          git -C $source -c core.safecrlf=false apply --whitespace=nowarn $patch
+          if ($LASTEXITCODE -ne 0) { throw 'Could not apply pinned source changes' }
+          if ((Get-FileHash -Algorithm SHA256 (Join-Path $source '.github/workflows/core-installer.yml')).Hash.ToLowerInvariant() -ne '8bb4af863e3c9aa3833528fc0a66c70b7ba44042c0d849ecc65ff6c6fc05824e') { throw 'Source hash mismatch: .github/workflows/core-installer.yml' }
+          if ((Get-FileHash -Algorithm SHA256 (Join-Path $source 'core/uchenik/webinar_media.py')).Hash.ToLowerInvariant() -ne '0795162fb13d9312d99975a6585c48cf3f47a7b1b26c2f09aa6cea6447dc6eb9') { throw 'Source hash mismatch: core/uchenik/webinar_media.py' }
+          if ((Get-FileHash -Algorithm SHA256 (Join-Path $source 'probes/capture-window.ps1')).Hash.ToLowerInvariant() -ne '06dbc4df064f82e010ccf60ebec299ad4aac6aeffb7e18c964a08eeffacd82ee') { throw 'Source hash mismatch: probes/capture-window.ps1' }
+          if ((Get-FileHash -Algorithm SHA256 (Join-Path $source 'probes/check-live-webinar.py')).Hash.ToLowerInvariant() -ne '0d829ab4a7ce9bbfa2fc8048b67b0918c15fd8e685a74ec22bad78ccf7483055') { throw 'Source hash mismatch: probes/check-live-webinar.py' }
+          if ((Get-FileHash -Algorithm SHA256 (Join-Path $source 'probes/check-mcp-bridge.py')).Hash.ToLowerInvariant() -ne '4c3963b8c80a808a31a2d7348034e14676a0eebb04773f5bf91471ff2f1a529a') { throw 'Source hash mismatch: probes/check-mcp-bridge.py' }
+          if ((Get-FileHash -Algorithm SHA256 (Join-Path $source 'src-tauri/src/main.rs')).Hash.ToLowerInvariant() -ne '9db3b6f0469d843a48fa3f7bae5fde0b547510e73c914bf1766b9f673ce8131d') { throw 'Source hash mismatch: src-tauri/src/main.rs' }
+          if ((Get-FileHash -Algorithm SHA256 (Join-Path $source 'src-tauri/windows/hooks.nsi')).Hash.ToLowerInvariant() -ne '133aaf3ab642d1046bd4ab41b17326de2aab68aebafe97e297b15f0efd0fd928') { throw 'Source hash mismatch: src-tauri/windows/hooks.nsi' }
+          if ((Get-FileHash -Algorithm SHA256 (Join-Path $source 'ui/float.html')).Hash.ToLowerInvariant() -ne 'fe4ca17b4b7fad1b1a475492d1a05dfd7fccfdf572a4adc57e78c7e8ca56a76a') { throw 'Source hash mismatch: ui/float.html' }
+          if ((Get-FileHash -Algorithm SHA256 (Join-Path $source 'ui/index.html')).Hash.ToLowerInvariant() -ne 'e4831c49238372792f92b8abb8adb0ae3be3c2c8879e3dffec8a877644d30acc') { throw 'Source hash mismatch: ui/index.html' }
+          Get-ChildItem -Force -LiteralPath $source | Copy-Item -Destination $env:GITHUB_WORKSPACE -Force -Recurse
+          'Exact source revision be9018486d8ce8fa1abb6cb81b6db4104590ccb3'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: core/build-requirements.lock
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          cache-on-failure: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: actions/cache@v4
+        with:
+          path: ~/.npm
+          key: npm-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
+      - name: Prepare Windows browser and speech fixture
+        if: (inputs.windows_verification || github.ref == 'refs/heads/ci/windows-stage1-clean')
+        shell: pwsh
+        run: |
+          $chrome = @("$env:ProgramFiles\Google\Chrome\Application", "${env:ProgramFiles(x86)}\Google\Chrome\Application") |
+            Where-Object { Test-Path (Join-Path $_ "chrome.exe") } | Select-Object -First 1
+          if (-not $chrome) { throw "Chrome is required for Windows verification" }
+          Add-Content $env:GITHUB_PATH $chrome
+          $archive = Join-Path $env:RUNNER_TEMP "uchenik-ru-asr.tar.bz2"
+          $model = "sherpa-onnx-streaming-zipformer-small-ru-vosk-int8-2025-08-16"
+          Invoke-WebRequest "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/$model.tar.bz2" -OutFile $archive
+          if ((Get-FileHash -Algorithm SHA256 $archive).Hash.ToLowerInvariant() -ne "6ba68a01ff3c5445aaf2d61e9b97b026f1149dcc9049d11af3f44f55176341d8") {
+            throw "ASR fixture checksum mismatch"
+          }
+          Add-Content $env:GITHUB_ENV "UCHENIK_TEST_ASR_ARCHIVE=$archive"
+      - name: Test exact source in both native Windows orders
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PYTHONPATH: core
+          UCHENIK_VAULT: memory
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          python -m pip install --disable-pip-version-check --require-hashes -r core/build-requirements.lock
+          python -I -B probes/test-safety-f1.py
+          python -I -B -O probes/test-safety-f1.py
+          python probes/run-core-tests.py --require-windows-cases 2>&1 | tee artifacts/windows-normal.log
+          python probes/run-core-tests.py --require-windows-cases --reverse 2>&1 | tee artifacts/windows-reverse.log
+          python -m uchenik --measure > measure-source.json
+          python -m uchenik --profile > resource-profile.json
+          python -m uchenik --session > resource-session.json
+      - name: Run the local webinar in native Windows Chromium
+        id: windows-webinar
+        continue-on-error: true
+        shell: bash
+        env:
+          PYTHONPATH: core
+          UCHENIK_VAULT: memory
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts/windows-browser
+          export PROBE_CHROMIUM="$(cygpath -w "$(command -v chrome.exe)")"
+          export PROBE_OUTPUT="$(cygpath -w "$RUNNER_TEMP/uchenik-webinar-proof")"
+          cat > artifacts/webinar-diagnostics.py <<'PYRUNNER'
+          import os
+          from pathlib import Path
+          import runpy
+          import sys
+          import traceback
+
+          from playwright.sync_api import Locator
+          from uchenik import webinar
+
+          original_check = webinar.check
+          def observed_check(payload):
+              try:
+                  result = original_check(payload)
+              except Exception:
+                  traceback.print_exc()
+                  raise
+              print("Preflight", {k: result.get(k) for k in ("picture", "sound", "asr_ready")}, flush=True)
+              return result
+          webinar.check = observed_check
+
+          original_wait = Locator.wait_for
+          def diagnostic_wait(locator, **kwargs):
+              try:
+                  return original_wait(locator, **kwargs)
+              except Exception:
+                  try:
+                      page = locator.page
+                      print("Webinar status", page.locator("#live-feedback").text_content(timeout=1000), flush=True)
+                      print("Preflight status", page.locator("#live-proof-text").text_content(timeout=1000), flush=True)
+                      page.screenshot(path=Path("artifacts/windows-browser/preflight-diagnostic.png"), timeout=2500)
+                  except Exception:
+                      traceback.print_exc()
+                  raise
+          Locator.wait_for = diagnostic_wait
+
+          script = Path("probes/check-live-webinar.py").resolve()
+          sys.argv = [str(script), "--chromium", os.environ["PROBE_CHROMIUM"],
+                      "--asr-archive", os.environ["UCHENIK_TEST_ASR_ARCHIVE"], "--output", os.environ["PROBE_OUTPUT"]]
+          runpy.run_path(str(script), run_name="__main__")
+          PYRUNNER
+          set +e
+          python artifacts/webinar-diagnostics.py 2>&1 | tee artifacts/windows-browser.log
+          rc="${PIPESTATUS[0]}"
+          set -e
+          cp "$RUNNER_TEMP"/uchenik-webinar-proof/visuals/*.png artifacts/windows-browser/ 2>/dev/null || true
+          exit "$rc"
+      - name: Practice sandbox keeps the secret and the network out
+        shell: bash
+        run: python -m unittest core.tests.test_isolation -v
+        env:
+          PYTHONPATH: core
+          PYTHONUTF8: "1"
+      - name: Test vendored Telegram login on Windows
+        if: matrix.os == 'windows-latest'
+        shell: bash
+        run: python -m unittest discover -v -s vendor/shtirlits/windows/tests -p 'test_*.py'
+      - name: Live MCP list for Claude Code and Codex
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm ci --no-audit --no-fund
+          export PATH="$PWD/node_modules/.bin:$PATH"
+          claude --version
+          codex --version
+          PYTHONPATH=core python3 probes/check-mcp-cli.py
+          PYTHONPATH=core python3 probes/check-mcp-clients.py
+      - name: Record native build toolchain
+        shell: bash
+        env:
+          UCHENIK_BUILD_TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          {
+            python -c 'import os, platform, sys; key = os.environ["UCHENIK_BUILD_TARGET"].split("-")[0]; arches = {"aarch64": {"arm64", "aarch64"}, "x86_64": {"AMD64", "x86_64"}}; print(platform.platform(), platform.machine()); sys.exit(0 if platform.machine() in arches[key] else 1)'
+            python -VV
+            node --version
+            npm --version
+            rustc -Vv
+            cargo -V
+          } > build-toolchain.txt
+      - name: Freeze core
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "${{ runner.temp }}/model-home"
+          if command -v cygpath >/dev/null; then export UCHENIK_HOME="$(cygpath -w "${{ runner.temp }}/model-home")"; else export UCHENIK_HOME="${{ runner.temp }}/model-home"; fi
+          PYTHONPATH=core python -m uchenik voice-fetch
+          if [ "$(uname)" = "Darwin" ]; then python probes/rename-python-bundle.py; fi
+          python probes/build-core.py --model-dir "$UCHENIK_HOME/models"
           if [ -f dist/uchenik-core.exe ]; then frozen_bin="./dist/uchenik-core.exe"; else frozen_bin="./dist/uchenik-core"; fi
           profile="${RUNNER_TEMP}/Профиль-Ученика"
           wav="${GITHUB_WORKSPACE}/core/tests/fixtures/ru-short.wav"
