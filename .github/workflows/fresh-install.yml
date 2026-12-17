@@ -1,4 +1,4 @@
-name: Verify NSIS on a fresh Windows runner
+name: Verify exact Windows engineering candidate
 
 on:
   push:
@@ -9,238 +9,135 @@ permissions:
   actions: read
 
 jobs:
-  clean-and-upgrade:
-    strategy:
-      fail-fast: false
-      matrix:
-        check: [native-frame]
+  migration:
     runs-on: windows-latest
-    timeout-minutes: 25
-    env:
-      PYTHONUTF8: "1"
-      PYTHONIOENCODING: utf-8
+    timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
-      - name: Restore exact verification source
-        shell: pwsh
-        run: |
-          $zip = Join-Path $env:RUNNER_TEMP 'uchenik-source.zip'
-          $parts = @(Get-ChildItem -LiteralPath 'source-archive' -Filter 'part-*.bin' -File | Sort-Object Name)
-          if ($parts.Count -ne 20) { throw "Unexpected source archive part count: $($parts.Count)" }
-          $output = [IO.File]::Create($zip)
-          try {
-            foreach ($part in $parts) {
-              $inputStream = $part.OpenRead()
-              try { $inputStream.CopyTo($output) } finally { $inputStream.Dispose() }
-            }
-          } finally { $output.Dispose() }
-          if ((Get-FileHash -Algorithm SHA256 $zip).Hash.ToLowerInvariant() -ne 'f5c833bd66890818aff0aca2c1d3e5373cdb65b600dd2e5c8d0f3a48dc4bfa8f') {
-            throw 'Source archive checksum mismatch'
-          }
-          $folder = Join-Path $env:RUNNER_TEMP 'uchenik-source'
-          Expand-Archive -LiteralPath $zip -DestinationPath $folder
-          Get-ChildItem -Force -LiteralPath (Join-Path $folder 'uchenik-stage1-windows') |
-            Copy-Item -Destination $env:GITHUB_WORKSPACE -Force -Recurse
-          $probes = @{
-            'check-live-webinar.py' = '0d829ab4a7ce9bbfa2fc8048b67b0918c15fd8e685a74ec22bad78ccf7483055'
-            'check-mcp-bridge.py' = 'ae70235ff6f3cc0cb2ec903fa905414d6e363db942340638000d4bd351ad0773'
-            'capture-window.ps1' = '06dbc4df064f82e010ccf60ebec299ad4aac6aeffb7e18c964a08eeffacd82ee'
-          }
-          foreach ($name in $probes.Keys) {
-            $from = Join-Path 'probe-overrides' $name
-            if ((Get-FileHash -Algorithm SHA256 $from).Hash.ToLowerInvariant() -ne $probes[$name]) {
-              throw "Verification probe checksum mismatch: $name"
-            }
-            Copy-Item -LiteralPath $from -Destination (Join-Path 'probes' $name) -Force
-          }
-          "Source revision a21a9bcfe55638852ca3f8b82f0889b2713bfeeb (prior verified archive plus checksummed probe updates)"
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - name: Install locked test dependencies
-        run: python -m pip install --disable-pip-version-check --require-hashes -r core/build-requirements.lock
-      - name: Wait for the specific engineering candidate
+      - name: Wait for installer from the pinned source run
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          for attempt in $(seq 1 28); do
-            artifact_id=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/50147801193/artifacts" --jq '.artifacts[] | select(.name == "windows-engineering-candidate" and .expired == false) | .id')
-            if [ -n "$artifact_id" ]; then echo "Candidate artifact $artifact_id"; exit 0; fi
-            state=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/50147801193" --jq '.status')
+          for attempt in $(seq 1 120); do
+            got=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/50159257833/artifacts" --jq '.artifacts[] | select(.name == "windows-engineering-candidate" and .expired == false) | .id')
+            if [ -n "$got" ]; then echo "Candidate artifact $got"; exit 0; fi
+            state=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/50159257833" --jq '.status')
             if [ "$state" = "completed" ]; then echo "Build ended without a candidate"; exit 1; fi
             sleep 20
           done
-          echo "Candidate not published before verification timeout"
           exit 1
       - uses: actions/download-artifact@v4
         with:
           name: windows-engineering-candidate
           path: candidate
-          run-id: 50147801193
+          run-id: 50159257833
           github-token: ${{ github.token }}
-      - name: Verify and stage the exact candidate
-        shell: pwsh
-        run: |
-          $installer = Get-ChildItem candidate -Filter "*windows-setup.exe" -File
-          if (@($installer).Count -ne 1) { throw "Expected one candidate installer" }
-          $sum = (Get-Content candidate/SHA256SUMS | Where-Object { $_.EndsWith(" " + $installer.Name) })
-          if (@($sum).Count -ne 1 -or (Get-FileHash -Algorithm SHA256 $installer.FullName).Hash.ToLowerInvariant() -ne ($sum -split "\s+")[0]) {
-            throw "Candidate package SHA-256 mismatch"
-          }
-          New-Item -ItemType Directory -Path src-tauri/target/release/bundle/nsis,artifacts -Force | Out-Null
-          Copy-Item -LiteralPath $installer.FullName -Destination src-tauri/target/release/bundle/nsis
-      - name: Verify clean installation and kernel shutdown on a fresh runner
-        if: matrix.check == 'clean-install'
-        shell: pwsh
-        run: |
-          $probe = Join-Path $env:GITHUB_WORKSPACE 'probes/capture-window.ps1'
-          $script = [IO.File]::ReadAllText($probe)
-          $original = '  $removed = Start-Process -FilePath $uninstall -ArgumentList "/S" -PassThru'
-          if (!$script.Contains($original)) { throw 'Pinned uninstall invocation missing' }
-          $fixed = @'
-          $testUninstaller = Join-Path $env:RUNNER_TEMP 'uchenik-uninstall-proof.exe'
-          Copy-Item -LiteralPath $uninstall -Destination $testUninstaller
-          $removed = Start-Process -FilePath $testUninstaller -ArgumentList "/S _?=$($exe.DirectoryName)" -PassThru
-          '@
-          [IO.File]::WriteAllText($probe, $script.Replace($original, $fixed))
-          powershell.exe -NoProfile -ExecutionPolicy Bypass -File probes/capture-window.ps1 -InstallationOnly |
-            Tee-Object -FilePath artifacts/windows-clean-install.log
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Fetch and verify the pinned upgrade baseline
-        if: matrix.check == 'upgrade'
+      - name: Fetch and verify the previous installer
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/old"
-          if ! gh run download 47633999168 --repo Margo1Di/uchenik-build --name installer-x86_64-pc-windows-msvc --dir "$RUNNER_TEMP/old"; then
-            curl --fail --location --output "$RUNNER_TEMP/old/Uchenik_0.1.9_windows-setup.exe" \
-              https://github.com/Margo1Di/uchenik-build/releases/download/uchenik-v0.1.9-47633999168/Uchenik_0.1.9_windows-setup.exe
-          fi
-          old=$(cygpath -w "$RUNNER_TEMP/old/Uchenik_0.1.9_windows-setup.exe")
-          python -c 'import hashlib,pathlib,sys; assert hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest()=="4c1fdf04bdf81ed9ba1a341e5c173ed2f0b8b0c624ccc4cf6caf617b05653107"' "$old"
-          echo "OLD_SETUP=$old" >> "$GITHUB_ENV"
-      - name: Verify upgrade and capture installed desktop windows
-        if: matrix.check == 'upgrade'
-        shell: pwsh
-        run: |
-          $probe = Join-Path $env:GITHUB_WORKSPACE 'probes/capture-window.ps1'
-          $script = [IO.File]::ReadAllText($probe)
-          $oldLaunch = '  Start-Process -FilePath $oldExe.FullName | Out-Null'
-          $oldBlockStart = $script.IndexOf($oldLaunch, [StringComparison]::Ordinal)
-          $oldBlockEnd = $script.IndexOf('  Write-Output ("OLD_RUNNING "', $oldBlockStart, [StringComparison]::Ordinal)
-          if ($oldBlockStart -lt 0 -or $oldBlockEnd -lt 0) { throw 'Pinned upgrade block missing' }
-          $oldBlockEnd = $script.IndexOf("`n", $oldBlockEnd) + 1
-          $closedCheck = @'
-            $oldPath = [IO.Path]::GetFullPath($oldExe.FullName)
-            $running = @(Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -eq $oldPath })
-            if ($running.Count -ne 0) { throw 'The baseline application is open. Close it before upgrading.' }
-            Write-Output 'OLD_INSTALLED_AND_CLOSED'
-          '@
-          [IO.File]::WriteAllText($probe, $script.Substring(0, $oldBlockStart) + $closedCheck + "`n" + $script.Substring($oldBlockEnd))
-          powershell.exe -NoProfile -ExecutionPolicy Bypass -File probes/capture-window.ps1 |
-            Tee-Object -FilePath artifacts/windows-installed.log
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Verify unselected capture refusal and a real selected Windows frame
-        if: matrix.check == 'native-frame'
+          gh run download 47633999168 --repo Margo1Di/uchenik-build --name installer-x86_64-pc-windows-msvc --dir "$RUNNER_TEMP/old"
+          echo "OLD_SETUP=$(cygpath -w "$RUNNER_TEMP/old/Uchenik_0.1.9_windows-setup.exe")" >> "$GITHUB_ENV"
+      - name: Prove running-app refusal, populated-profile migration and clean removal
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          Start-Transcript -Path artifacts/windows-selected-frame.log
-          $setup = Get-ChildItem src-tauri/target/release/bundle/nsis -Filter '*windows-setup.exe'
-          $install = Start-Process -FilePath $setup.FullName -ArgumentList '/S' -PassThru
-          if (!$install.WaitForExit(180000) -or $install.ExitCode -ne 0) { throw 'Candidate install failed' }
-          $appExe = Join-Path $env:LOCALAPPDATA 'Uchenik/uchenik.exe'
-          $app = Start-Process -FilePath $appExe -PassThru
+          New-Item -ItemType Directory -Path artifacts -Force | Out-Null
+          Start-Transcript -Path artifacts/windows-migration.log
+          $installer = @(Get-ChildItem candidate -Filter '*windows-setup.exe' -File)
+          if ($installer.Count -ne 1) { throw 'Expected one candidate' }
+          $expected = @(Get-Content candidate/SHA256SUMS | Where-Object { $_.EndsWith(" " + $installer[0].Name) })
+          if ($expected.Count -ne 1 -or (Get-FileHash $installer[0].FullName).Hash.ToLowerInvariant() -ne ($expected[0] -split '\s+')[0]) {
+            throw 'Candidate checksum mismatch'
+          }
+          if ((Get-FileHash $env:OLD_SETUP).Hash.ToLowerInvariant() -ne '4c1fdf04bdf81ed9ba1a341e5c173ed2f0b8b0c624ccc4cf6caf617b05653107') {
+            throw 'Baseline checksum mismatch'
+          }
+          $candidate = $installer[0].FullName
           $runtime = Join-Path $env:APPDATA 'Uchenik/runtime'
-          $until = (Get-Date).AddSeconds(120)
-          $health = $null
-          while ((Get-Date) -lt $until) {
-            try {
-              $core = Get-Content (Join-Path $runtime 'instance.json') -Raw | ConvertFrom-Json
-              $token = (Get-Content (Join-Path $runtime 'human.token') -Raw).Trim()
-              $auth = @{Authorization = "Bearer $token"}
-              $uri = "http://127.0.0.1:$($core.port)"
-              $health = Invoke-RestMethod -Uri "$uri/health" -Headers $auth -TimeoutSec 5 -NoProxy
-              if ($health.name -eq 'uchenik' -and $health.role -eq 'human' -and $health.version -eq '0.1.10') { break }
-            } catch { }
-            Start-Sleep -Seconds 2
+          function Run-Setup([string]$File, [int]$Timeout, [string]$Arguments = '/S') {
+            $process = Start-Process $File -ArgumentList $Arguments -PassThru
+            if (!$process.WaitForExit($Timeout)) { throw 'Installer did not exit within its deadline' }
+            return $process.ExitCode
           }
-          if ($health.name -ne 'uchenik' -or $health.version -ne '0.1.10') { throw 'Installed core was not ready' }
-          function Capture([hashtable]$Body) {
-            Invoke-RestMethod -Method Post -Uri "$uri/v1/capture" -Headers $auth -ContentType 'application/json' -Body ($Body | ConvertTo-Json -Compress) -TimeoutSec 45 -NoProxy
-          }
-          $denied = Capture @{}
-          if ($denied.status -ne 'failed' -or $denied.frame) { throw 'An unselected window was captured' }
-          Write-Output 'UNSELECTED_CAPTURE_REFUSED'
-          $fixturePath = Join-Path $env:RUNNER_TEMP 'uchenik-native-frame-fixture.ps1'
-          @'
-          Add-Type -AssemblyName System.Windows.Forms,System.Drawing
-          $f = New-Object Windows.Forms.Form
-          $f.Text = 'Uchenik Stage 1 Selected Window Fixture'
-          $f.Size = New-Object Drawing.Size(520,300)
-          $f.BackColor = [Drawing.Color]::Navy
-          $l = New-Object Windows.Forms.Label
-          $l.Text = 'Windows Stage 1 capture fixture'
-          $l.ForeColor = [Drawing.Color]::White
-          $l.Font = New-Object Drawing.Font('Arial',18)
-          $l.AutoSize = $true
-          $f.Controls.Add($l)
-          $f.Add_Paint({
-            param($sender, $event)
-            for ($row = 0; $row -lt 7; $row++) {
-              for ($column = 0; $column -lt 13; $column++) {
-                $brush = if ((($column + $row) % 2) -eq 0) { [Drawing.Brushes]::Gold } else { [Drawing.Brushes]::DarkBlue }
-                $event.Graphics.FillRectangle($brush, (20 + $column * 36), (35 + $row * 28), 36, 28)
-              }
-            }
-          })
-          [void]$f.ShowDialog()
-          '@ | Set-Content -LiteralPath $fixturePath -Encoding UTF8
-          $fixture = Start-Process powershell.exe -ArgumentList "-NoProfile -STA -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$fixturePath`"" -PassThru
-          try {
-            $selected = @()
-            $end = (Get-Date).AddSeconds(30)
+          function Wait-Kernel([string]$Version) {
+            $until = (Get-Date).AddSeconds(120)
             do {
-              $sources = Invoke-RestMethod -Uri "$uri/v1/capture/sources" -Headers $auth -TimeoutSec 8 -NoProxy
-              $selected = @($sources.sources | Where-Object { $_.kind -eq 'window' -and $_.title -eq 'Uchenik Stage 1 Selected Window Fixture' -and $_.native.pid -eq $fixture.Id })
-              if ($selected.Count -eq 1) { break }
-              Start-Sleep -Milliseconds 400
-            } while ((Get-Date) -lt $end)
-            if ($selected.Count -ne 1) { throw 'Could not identify the exact desktop fixture' }
-            $ack = Capture @{select = $selected[0].id}
-            if ($ack.selected -ne $selected[0].id) { throw 'Selected window receipt does not match' }
-            $env:PYTHONPATH = 'core'
-            $binding = $selected[0].native | ConvertTo-Json -Compress
-            $binding | python -c 'import json, sys; from uchenik.window_capture import _render_wgc; p=json.load(sys.stdin); print("SOURCE_WGC_PNG",len(_render_wgc(p["hwnd"])))' 2>&1 | ForEach-Object { Write-Output $_ }
-            Write-Output ('SOURCE_WGC_EXIT ' + $LASTEXITCODE)
-            $shot = Capture @{}
-            if ($shot.status -ne 'completed' -or $shot.frame.bytes -le 512) { throw ('Selected native frame capture failed: ' + $shot.status + ' ' + $shot.error) }
-            $frame = Join-Path (Join-Path $env:APPDATA 'Uchenik/captures') $shot.frame.name
-            if ((Get-FileHash -Algorithm SHA256 $frame).Hash.ToLowerInvariant() -ne $shot.frame.sha256) { throw 'Saved frame checksum mismatch' }
-            Add-Type -AssemblyName System.Drawing
-            $picture = [Drawing.Image]::FromFile($frame)
-            try {
-              if ($picture.Width -lt 300 -or $picture.Width -gt 750 -or $picture.Height -lt 150 -or $picture.Height -gt 500) { throw 'Image dimensions do not match the selected window' }
-            } finally { $picture.Dispose() }
-            Copy-Item -LiteralPath $frame -Destination artifacts/windows-selected-frame.png
-            Write-Output 'NATIVE_SELECTED_WINDOW_FRAME_OK'
-          } finally {
-            if (!$fixture.HasExited) { [void]$fixture.CloseMainWindow() }
+              try {
+                $instance = Get-Content (Join-Path $runtime 'instance.json') -Raw | ConvertFrom-Json
+                $token = (Get-Content (Join-Path $runtime 'human.token') -Raw).Trim()
+                $headers = @{Authorization = "Bearer $token"}
+                $base = "http://127.0.0.1:$($instance.port)"
+                $health = Invoke-RestMethod "$base/health" -Headers $headers -TimeoutSec 5 -NoProxy
+                if ($health.version -eq $Version -and $health.name -eq 'uchenik' -and $health.role -eq 'human') {
+                  return @{Instance = $instance; Headers = $headers; Base = $base}
+                }
+              } catch { }
+              Start-Sleep -Seconds 1
+            } while ((Get-Date) -lt $until)
+            throw "Kernel $Version was not ready"
           }
+          function Post-Api($Core, $Path, $Body) {
+            Invoke-RestMethod -Method Post -Uri ($Core.Base + $Path) -Headers $Core.Headers -NoProxy -TimeoutSec 60 -ContentType 'application/json' -Body ($Body | ConvertTo-Json -Depth 8 -Compress)
+          }
+          function Stop-Core($Core, $Shell) {
+            $stop = Post-Api $Core '/v1/runtime/stop' @{confirmation = $true}
+            if ($stop.status -ne 'stopping') { throw 'Kernel did not acknowledge stop' }
+            $receipt = Get-Content (Join-Path $runtime 'stop-receipt.json') -Raw | ConvertFrom-Json
+            if (!$receipt.cleanup_confirmed -or $receipt.instance_id -ne $Core.Instance.instance_id) {
+              throw 'Invalid kernel stop receipt'
+            }
+            $kernelProcess = Get-Process -Id $Core.Instance.pid -ErrorAction SilentlyContinue
+            if ($kernelProcess -and !$kernelProcess.WaitForExit(30000)) { throw 'Kernel process survived its acknowledged stop' }
+            if (!$Shell.HasExited) {
+              Stop-Process -Id $Shell.Id -Force
+              if (!$Shell.WaitForExit(15000)) { throw 'Runner test shell did not exit' }
+            }
+          }
+          if ((Run-Setup $env:OLD_SETUP 180000) -ne 0) { throw 'Baseline installation failed' }
+          $oldName = -join ([char]0x0423,[char]0x0447,[char]0x0435,[char]0x043D,[char]0x0438,[char]0x043A)
+          $newExe = Join-Path $env:LOCALAPPDATA 'Uchenik/uchenik.exe'
+          $oldExe = @((Join-Path $env:LOCALAPPDATA "$oldName/uchenik.exe"), $newExe) |
+            Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+          if (!$oldExe) { throw 'Baseline application not found' }
+          $oldApp = Start-Process -FilePath $oldExe -PassThru
+          $old = Wait-Kernel '0.1.9'
+          $sampleName = 'stage1-upgrade-course-verified.txt'
+          $record = Post-Api $old '/v1/imports' @{ files = @(@{ name = $sampleName; text = 'Data created by the prior installed application for the migration check.' }) }
+          if ($record.status -ne 'completed' -or $record.saved -ne 1) { throw 'Could not populate the old profile' }
+          $oldBinary = (Get-FileHash -LiteralPath $oldExe).Hash
+          $blocked = Run-Setup $candidate 30000
+          if ($blocked -ne 2) { throw "Open-application update did not refuse with error 2 (received $blocked)" }
+          $still = Wait-Kernel '0.1.9'
+          if ($still.Instance.instance_id -ne $old.Instance.instance_id -or (Get-FileHash -LiteralPath $oldExe).Hash -ne $oldBinary) {
+            throw 'The blocked update changed or stopped the prior application'
+          }
+          Write-Output 'OPEN_UPDATE_REFUSED_WITHOUT_REPLACEMENT'
+          Stop-Core $old $oldApp
+          if ((Run-Setup $candidate 180000) -ne 0) { throw 'Update with closed application failed' }
+          $newApp = Start-Process -FilePath $newExe -PassThru
+          $new = Wait-Kernel '0.1.10'
+          $records = Invoke-RestMethod ($new.Base + '/v1/documents') -Headers $new.Headers -NoProxy -TimeoutSec 15
+          $documents = if ($records.documents) { @($records.documents) } else { @($records) }
+          if (@($documents | Where-Object { $_.title -eq $sampleName }).Count -ne 1) { throw 'Imported baseline record was not preserved exactly once' }
+          Write-Output 'POPULATED_PROFILE_MIGRATION_OK'
+          Stop-Core $new $newApp
+          $uninstaller = Join-Path (Split-Path $newExe -Parent) 'uninstall.exe'
+          $copy = Join-Path $env:RUNNER_TEMP 'uchenik-verified-uninstall.exe'
+          Copy-Item $uninstaller $copy
+          if ((Run-Setup $copy 120000 ("/S _?=" + (Split-Path $newExe -Parent))) -ne 0 -or (Test-Path $newExe)) {
+            throw 'Candidate uninstallation failed'
+          }
+          Write-Output 'CANDIDATE_UNINSTALL_OK'
           Stop-Transcript
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: fresh-windows-${{ matrix.check }}-evidence
+          name: windows-populated-migration-evidence
+          path: artifacts/windows-migration.log
           if-no-files-found: warn
-          retention-days: 3
-          path: |
-            app-*.png
-            window-list.txt
-            artifacts/acceptance.md
-            artifacts/windows-*.log
-            artifacts/windows-selected-frame.png
+          retention-days: 7
