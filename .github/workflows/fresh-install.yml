@@ -189,6 +189,15 @@ jobs:
           $l.Font = New-Object Drawing.Font('Arial',18)
           $l.AutoSize = $true
           $f.Controls.Add($l)
+          $f.Add_Paint({
+            param($sender, $event)
+            for ($row = 0; $row -lt 7; $row++) {
+              for ($column = 0; $column -lt 13; $column++) {
+                $brush = if ((($column + $row) % 2) -eq 0) { [Drawing.Brushes]::Gold } else { [Drawing.Brushes]::DarkBlue }
+                $event.Graphics.FillRectangle($brush, (20 + $column * 36), (35 + $row * 28), 36, 28)
+              }
+            }
+          })
           [void]$f.ShowDialog()
           '@ | Set-Content -LiteralPath $fixturePath -Encoding UTF8
           $fixture = Start-Process powershell.exe -ArgumentList "-NoProfile -STA -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$fixturePath`"" -PassThru
@@ -204,6 +213,10 @@ jobs:
             if ($selected.Count -ne 1) { throw 'Could not identify the exact desktop fixture' }
             $ack = Capture @{select = $selected[0].id}
             if ($ack.selected -ne $selected[0].id) { throw 'Selected window receipt does not match' }
+            $env:PYTHONPATH = 'core'
+            $binding = $selected[0].native | ConvertTo-Json -Compress
+            $binding | python -c 'import json, sys; from uchenik.window_capture import _render_wgc; p=json.load(sys.stdin); print("SOURCE_WGC_PNG",len(_render_wgc(p["hwnd"])))' 2>&1 | ForEach-Object { Write-Output $_ }
+            Write-Output ('SOURCE_WGC_EXIT ' + $LASTEXITCODE)
             $shot = Capture @{}
             if ($shot.status -ne 'completed' -or $shot.frame.bytes -le 512) { throw ('Selected native frame capture failed: ' + $shot.status + ' ' + $shot.error) }
             $frame = Join-Path (Join-Path $env:APPDATA 'Uchenik/captures') $shot.frame.name
