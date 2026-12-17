@@ -52,11 +52,12 @@ jobs:
             if (!$process.WaitForExit($Timeout)) { throw 'Installer did not exit within its deadline' }
             return $process.ExitCode
           }
-          function Wait-Kernel([string]$Version) {
+          function Wait-Kernel([string]$Version, [string]$Previous = '') {
             $until = (Get-Date).AddSeconds(120)
             do {
               try {
                 $instance = Get-Content (Join-Path $runtime 'instance.json') -Raw | ConvertFrom-Json
+                if ($instance.instance_id -eq $Previous) { throw 'Previous instance receipt' }
                 $token = (Get-Content (Join-Path $runtime 'human.token') -Raw).Trim()
                 $headers = @{Authorization = "Bearer $token"}
                 $base = "http://127.0.0.1:$($instance.port)"
@@ -73,12 +74,30 @@ jobs:
             Invoke-RestMethod -Method Post -Uri ($Core.Base + $Path) -Headers $Core.Headers -NoProxy -TimeoutSec 60 -ContentType 'application/json' -Body ($Body | ConvertTo-Json -Depth 8 -Compress)
           }
           function Stop-Core($Core, $Shell) {
-            $stop = Post-Api $Core '/v1/runtime/stop' @{confirmation = $true}
-            if ($stop.status -ne 'stopping') { throw 'Kernel did not acknowledge stop' }
-            $receipt = Get-Content (Join-Path $runtime 'stop-receipt.json') -Raw | ConvertFrom-Json
-            if (!$receipt.cleanup_confirmed -or $receipt.instance_id -ne $Core.Instance.instance_id) {
-              throw 'Invalid kernel stop receipt'
-            }
+            $until = (Get-Date).AddSeconds(25)
+            $verified = $false
+            do {
+              $receipt = $null
+              try {
+                $receipt = Get-Content (Join-Path $runtime 'stop-receipt.json') -Raw -ErrorAction Stop | ConvertFrom-Json
+              } catch { }
+              if ($receipt.cleanup_confirmed -and $receipt.instance_id -eq $Core.Instance.instance_id -and
+                  $receipt.port -eq $Core.Instance.port) {
+                $verified = $true
+                break
+              }
+              try {
+                $reply = Invoke-RestMethod -Method Post -Uri ($Core.Base + '/v1/runtime/stop') -Headers $Core.Headers -NoProxy -TimeoutSec 12 -ContentType 'application/json' -Body '{"confirmation":true}' -StatusCodeVariable stopCode
+                if ($stopCode -notin 200,202 -or $reply.status -ne 'stopping') { throw 'Kernel did not accept the stop request' }
+                Write-Output "KERNEL_STOP_HTTP $stopCode"
+              } catch {
+                # The listener may close between a stop acknowledgement and the next probe.
+                Write-Output ('KERNEL_STOP_RECHECK ' + $_.Exception.GetType().Name)
+              }
+              Start-Sleep -Milliseconds 300
+            } while ((Get-Date) -lt $until)
+            if (!$verified) { throw 'No cleanup receipt for the exact installed instance' }
+            Write-Output 'KERNEL_STOP_CONFIRMED'
             $kernelProcess = Get-Process -Id $Core.Instance.pid -ErrorAction SilentlyContinue
             if ($kernelProcess -and !$kernelProcess.WaitForExit(30000)) { throw 'Kernel process survived its acknowledged stop' }
             if (!$Shell.HasExited) {
@@ -108,7 +127,7 @@ jobs:
           Stop-Core $core $app
           if ((Run-Setup $candidate 180000) -ne 0) { throw 'Reinstall with closed application failed' }
           $appAgain = Start-Process -FilePath $exe -PassThru
-          $again = Wait-Kernel '0.1.10'
+          $again = Wait-Kernel '0.1.10' $core.Instance.instance_id
           $records = Invoke-RestMethod ($again.Base + '/v1/documents') -Headers $again.Headers -NoProxy -TimeoutSec 15
           $documents = if ($records.documents) { @($records.documents) } else { @($records) }
           if (@($documents | Where-Object { $_.source -eq $sampleName }).Count -ne 1) {
